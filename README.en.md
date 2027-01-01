@@ -8,7 +8,7 @@
 
 <p align="center">Find the main idea of a long English sentence, then see how each phrase fits.</p>
 
-<p align="center"><a href="https://github.com/M1saka2003/PhraseLens/releases/tag/v0.1.0">Download for Windows</a></p>
+<p align="center"><a href="https://github.com/M1saka2003/PhraseLens/releases/latest">Download the latest Windows release</a></p>
 
 ## Explore a sentence
 
@@ -33,6 +33,7 @@ The app displays labels and explanations in Chinese. Here is what the labels in 
 
 ## Read at your own pace
 
+- **Explore nested clauses.** Select the relative clause to see which noun it describes, then select `lent` inside it to see the verb’s role. Use the arrow to collapse or expand the clause.
 - **Switch between text and annotations.** Paste a passage and press `Ctrl + Enter` to analyze it. Switch back to the original to edit and try again.
 - **Read one sentence at a time.** Select a sentence number or use the arrow buttons. The notes follow your selection while the passage stays in view.
 - **Explore grammar in context.** See what a clause modifies, what a pronoun refers to, and how common expressions work.
@@ -43,4 +44,4 @@ The app displays labels and explanations in Chinese. Here is what the labels in 
 
 Explore the built-in example without a model. For your own text, connect to a local Strata server or an API compatible with OpenAI Chat Completions. You can enable deeper reasoning on supported models. Remote providers receive the text you submit and may charge for requests.
 
-> This version shows one level of annotations. Nested clauses may be only partly marked, and model-generated translations and grammar notes can contain mistakes.
+> If a clause cannot be matched to the original text, PhraseLens warns you and keeps the phrases it can match. The model may still miss a clause or misinterpret a sentence.

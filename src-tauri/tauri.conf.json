@@ -1,6 +1,6 @@
 {
   "productName": "PhraseLens",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "app.phraselens.desktop",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -11,7 +11,7 @@
   "app": {
     "windows": [
       {
-        "title": "句析 · PhraseLens",
+        "title": "句析 · PhraseLens 0.2",
         "width": 812,
         "height": 866,
         "minWidth": 545,

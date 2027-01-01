@@ -1,7 +1,21 @@
 export type Part={label:string, text:string, gloss:string, gap:string}
-export type Sentence={parts:Part[],translation:string,core:string,notes:string[][]}
+type Scope=Omit<Part,'gap'> & {start:number,end:number}
+export type Branch=Omit<Part,'gap'> & {id:number,children?:Branch[]}
+export type Sentence={parts:Part[],groups:Scope[],tree:Branch[],warnings:string[],translation:string,core:string,notes:string[][]}
 // Short, locally written reading cues. They explain the label, not a second model prediction.
 const guides:[RegExp,string][]=[
+  [/^主句$/,'先读这一段，找出句子最想告诉你的事，再把旁边的从句加回来。'],
+  [/关系代词.*主语/,'这个词把定语从句接到前文，同时充当从句的主语。看它后面的动词，就能知道它在从句里做了什么。'],
+  [/关系代词.*宾语/,'这个词指代前面的内容，在从句中作宾语。可以先找从句的主语和动词，再问动作涉及谁或什么。'],
+  [/非限制性定语从句/,'这部分给前文补充信息。先读逗号前的内容，再看从句解释的是某个名词，还是刚说的整件事。'],
+  [/时间状语从句/,'把框里整段当成时间背景，先读主句，再问“这件事在什么时候发生？”'],
+  [/并列谓语/,'往前找共用的主语。几个动作都要和这个主语连起来读。'],
+  [/次数状语/,'它说明动作发生了几次，回答“多少次？”'],
+  [/频率状语|频率副词/,'它告诉你一件事多久发生一次，或是否经常发生。'],
+  [/程度状语|程度副词/,'它告诉你后面的动作或状态达到了什么程度。'],
+  [/方向状语/,'把它和前面的移动动作连起来读，看动作朝哪里去。介词后面的名词说明方向或目的地。'],
+  [/不定式.*宾语|宾语.*不定式/,'从前一个动词往后问“要做什么？”把 to 和后面的动作连起来读。'],
+  [/主语补足语|主补/,'这部分描述主语的状态或身份。把它和主语放在一起读，看看主语最后怎么样了。'],
   [/引导词|关系代词|关系副词/,'它把从句接到主句里。先找出它带出的那一小句，再看这部分修饰谁或补充什么。'],
   [/定语从句/,'这一小句通常用来说明前面的名词。试着问“哪一个？”或“什么样的？”，翻译时常把它放在名词前，加上“的”。'],
   [/宾语从句/,'把整段当成一个整体，想一想它回答了前面动词或介词提出的什么问题。例如 I know where he lives 中，后半句回答“我知道什么”。'],
@@ -27,6 +41,9 @@ const guides:[RegExp,string][]=[
 ]
 export function guide(label:string){return guides.find(([rule])=>rule.test(label))?.[1]??''}
 export function tone(s:string){
+  if(/^主句$/.test(s))return 'main-clause'
+  if(/引导词|关系代词|关系副词/.test(s))return 'blue'
+  if(/主语补|宾语补/.test(s))return 'orange'
   if(/从句|独立主格/.test(s))return 'coral'
   if(/主语/.test(s))return 'purple'
   if(/谓语|动词|助动|系动/.test(s)&&!/非谓|动名/.test(s))return 'green'
@@ -46,14 +63,241 @@ function chars(source:string){
   return {pos,units}
 }
 function asText(v:unknown){return typeof v==='string'?v.trim():''}
+// Occasionally a provider stops immediately after the last note. Accept only
+// missing closing delimiters, never complete a word, string or missing field.
+function readJSON(output:string){
+  const start=output.search(/[\[{]/)
+  const end=Math.max(output.lastIndexOf('}'),output.lastIndexOf(']'))
+  const json=output.slice(start,end+1)
+  try{return JSON.parse(json)}catch{
+    if(!/^(?:\s*|\s*\x60{3}\s*)$/.test(output.slice(end+1)))throw Error(invalid)
+    const ends:string[]=[]
+    let quoted=false
+    for(let i=0;i<json.length;i++){
+      const ch=json[i]
+      if(quoted&&ch==='\\'){i++;continue}
+      if(ch==='"')quoted=!quoted
+      if(quoted)continue
+      if(ch==='['||ch==='{')ends.push(ch==='['?']':'}')
+      if((ch===']'||ch==='}')&&ends.pop()!==ch)throw Error(invalid)
+    }
+    if(quoted||!ends.length||ends.length>3)throw Error(invalid)
+    return JSON.parse(json+ends.reverse().join(''))
+  }
+}
+const keyOf=(s:string)=>chars(s).units.join('')
+type Row={label:string,text:string,gloss:string}
+
+function prepareRows(rows:unknown[],groups:unknown[]):Row[]{
+  const flat=rows.map((row:any)=>{
+    const [label,text,gloss]=(Array.isArray(row)?row:[row?.role??row?.label,row?.text,row?.gloss??row?.meaning??row?.translation]).map(asText)
+    if(!label||(!text&&!/标点|省略/.test(label)))throw Error(invalid)
+    return {label,text,gloss:gloss||''}
+  }).filter(r=>keyOf(r.text)&&!(/^(?:\(that\)|（that）|\[that\])$/i.test(r.text)&&/引导|省略|连接/.test(r.label+r.gloss)))
+  // Some answers put both the summary and its complete expansion into parts.
+  // Promote the summary only when the expansion reproduces the entire span.
+  return flat.filter((row,i)=>{
+    if(!/从句|不定式|主句$/.test(row.label))return true
+    const key=keyOf(row.text)
+    let expansion=''
+    for(let j=i+1;j<flat.length;j++){
+      expansion+=keyOf(flat[j].text)
+      if(!key.startsWith(expansion))break
+      if(expansion===key&&j>i+1){
+        groups.push([row.label,row.text,row.gloss])
+        return false
+      }
+    }
+    return true
+  })
+}
+
+function original(parts:Part[],start:number,end:number){
+  return parts.slice(start,end).map(p=>p.text+p.gap).join('').trimEnd()
+}
+
+const modifiers=new Map([
+  ['always','总是'],['usually','通常'],['often','经常'],['sometimes','有时'],
+  ['rarely','很少'],['seldom','很少'],['never','从不'],['almost','几乎'],['nearly','差不多']
+])
+const modifierRole=(word:string)=>/^(almost|nearly)$/.test(word)?'程度状语':'频率状语'
+const controlVerb=/^(?:try|tries|tried|want|wants|wanted|plan|plans|planned|hope|hopes|hoped|decide|decides|decided|intend|intends|intended)$/i
+const finite=(s:string)=>/谓语|系动词/.test(s)&&!/非谓语|从句$/.test(s)
+
+// Apply a small set of local checks to the aligned text, never to the translation.
+// In particular, an intervening adverb does not turn "try to do" into a purpose adjunct.
+function refineParts(parts:Part[]){
+  for(let i=0;i<parts.length;i++){
+    const p=parts[i]
+    const first=/^([A-Za-z]+)(\s+)(\S[\s\S]*)$/.exec(p.text)
+    if(first&&/谓语|表语|系动词/.test(p.label)&&!/非谓|从句$/.test(p.label)){
+      const word=first[1].toLowerCase(),meaning=modifiers.get(word)
+      const conjunction=/^(and|or|but)$/.test(word)
+      if(meaning||conjunction){
+        parts.splice(i,0,{label:meaning?modifierRole(word):'并列连词',text:first[1],gap:first[2],
+          gloss:meaning??(word==='or'?'或者':word==='but'?'但是':'并且')})
+        p.text=first[3]
+        p.gloss=meaning&&p.gloss.startsWith(meaning)?p.gloss.slice(meaning.length):p.gloss
+        continue
+      }
+    }
+    const word=keyOf(p.text)
+    if(modifiers.has(word)&&!/主语|宾语/.test(p.label))p.label=modifierRole(word)
+    if(/^(?:many|several|a few|multiple|two|three|four|five|six|seven|eight|nine|ten|\d+)\s+times\b[,.!?]?$/i.test(p.text)&&/状语|副词/.test(p.label))p.label='次数状语'
+    if(/^(?:从句|主句)?谓语[一二三四五六七八九\d①②③④⑤⑥⑦⑧⑨]+$/.test(p.label))p.label='并列谓语'
+    if(/^引导词[\/（]/.test(p.label)&&/时间/.test(p.label))p.label='引导词'
+    if(/^表语[\/（]状态/.test(p.label))p.label='表语'
+    if(/^to\s+/i.test(p.text)&&/不定式|宾语|目的状语/.test(p.label)){
+      let prev=i-1
+      while(prev>=0&&/状语|副词/.test(parts[prev].label))prev--
+      if(prev>=0&&finite(parts[prev].label)&&controlVerb.test(parts[prev].text))p.label='不定式作宾语'
+    }
+    // Only split literal motion. Keep idioms such as "ran into a friend" intact.
+    const move=/^([a-z]+)(\s+)(into)$/i.exec(p.text)
+    const dest=parts[i+1]
+    if(move&&finite(p.label)&&/^(?:走|步|迈|跑|冲|爬|跳|奔|踏|驶|飞)进(?:入)?$/.test(p.gloss)
+       &&dest&&p.gap&&/宾语/.test(dest.label)&&!/从句/.test(dest.label)){
+      dest.text=move[3]+p.gap+dest.text
+      dest.label='方向状语'
+      if(dest.gloss)dest.gloss='进入'+dest.gloss
+      p.text=move[1];p.gap=move[2]
+      p.gloss=p.gloss.replace(/(.+)进(?:入)?$/,'$1')
+    }
+  }
+}
+
+// Outer spans are matched on complete word blocks. Never guess an offset by
+// counting commas or words, since both repeated words and coordinated verbs occur.
+function scopesFor(parts:Part[],raw:unknown,warnings:Set<string>){
+  const keys=parts.map(p=>chars(p.text).units.join(''))
+  const groups:Scope[]=[]
+  const warn=()=>warnings.add('有一处结构范围无法与原文对齐，已保留内部词组。')
+  for(const row of Array.isArray(raw)?raw:[]){
+    const [label,quote,gloss]=(Array.isArray(row)?row:[row?.label??row?.role??row?.type,row?.text??row?.span,row?.gloss??row?.explanation]).map(asText)
+    if(!label||!quote){warn();continue}
+    const key=chars(quote).units.join('')
+    let match:Scope|undefined
+    for(let start=0;start<parts.length&&!match;start++){
+      if(!key.startsWith(keys[start]))continue
+      let text=''
+      for(let end=start+1;end<=parts.length;end++){
+        text+=keys[end-1]
+        if(!key.startsWith(text))break
+        if(text!==key)continue
+        if(!groups.some(g=>g.start===start&&g.end===end))
+          match={start,end,label,gloss:gloss||'',text:original(parts,start,end)}
+        break
+      }
+    }
+    if(!match){
+      if(groups.some(g=>keyOf(g.text)===key))continue
+      warn();continue
+    }
+    if(match.end-match.start===1){
+      if(/从句/.test(label))warnings.add('一处从句没有展开完整，建议单独解析这一句。')
+      continue
+    }
+    if(/从句/.test(label)&&!parts.slice(match.start,match.end).some(p=>finite(p.label)||/助动|情态动词|动词短语/.test(p.label))){
+      warnings.add('有一处从句缺少可确认的谓语，已暂时隐藏该分组。')
+      continue
+    }
+    groups.push(match)
+  }
+  // Enclose the adjoining main clause only at unambiguous sentence edges.
+  // A relative clause embedded in a subject must not break up the main clause.
+  const addMain=(start:number,end:number)=>{
+    const span=parts.slice(start,end)
+    if(!span.some(p=>/主语/.test(p.label))||!span.some(p=>finite(p.label)))return
+    groups.push({start,end,label:'主句',text:original(parts,start,end),gloss:'先读这一段，抓住全句的主要意思。'})
+  }
+  if(!groups.some(g=>g.label==='主句')){
+    const leading=groups.find(g=>g.start===0&&/状语从句/.test(g.label)&&/[,，]$/.test(parts[g.end-1].text))
+    const trailing=groups.find(g=>g.end===parts.length&&g.start>0&&/非限制性定语从句/.test(g.label)&&/[,，]$/.test(parts[g.start-1].text))
+    if(leading&&trailing&&leading.end<trailing.start)addMain(leading.end,trailing.start)
+    else if(leading)addMain(leading.end,parts.length)
+    else if(trailing)addMain(0,trailing.start)
+  }
+  return groups.sort((a,b)=>a.start-b.start||b.end-a.end)
+}
+
+function clauseRoles(parts:Part[],groups:Scope[],notes:string[][],warnings:Set<string>){
+  const local=parts.map((_,i)=>groups.filter(g=>g.start<=i&&i<g.end).pop())
+  const previousVerb=new Map<Scope|undefined,Part>()
+  for(const [i,p] of parts.entries()){
+    const group=local[i],next=parts[i+1]
+    if(group){
+      p.label=p.label.replace(/^(?:从句|主句)(?=主语|宾语|谓语|系动词|表语|状语|引导词)/,'')
+      if(group.start===i&&/定语从句/.test(group.label)&&/^(who|which|that)$/i.test(p.text)){
+        if(next&&finite(next.label))p.label='关系代词兼主语'
+        else if(/作.{0,6}宾语/.test(p.gloss))p.label='关系代词兼宾语'
+      }
+    }
+    if(/从句$/.test(p.label)&&!group){
+      if(/^(?:every time|each time|when|if|as soon as|while|because|though|although|unless|that|which|who)$/i.test(p.text)){
+        p.label='引导词'
+        warnings.add('模型只标出了引导词，从句的完整范围尚未确认。')
+      }else warnings.add('有一处从句未拆出内部成分。')
+    }
+    if(/主语/.test(p.label)&&!/补|形式/.test(p.label))previousVerb.delete(group)
+    const earlier=previousVerb.get(group)
+    // Cross-check an impossible conjunction against the model's own analysis.
+    if(/并列连词/.test(p.label)&&/^[a-z]+ed$/i.test(p.text)){
+      if(earlier&&notes.some(n=>n.some(t=>/并列的?谓语/.test(t)&&t.toLowerCase().includes(p.text.toLowerCase())))){
+        p.label='并列谓语'
+      }else{
+        p.label='成分待确认'
+        warnings.add('有一处词性和标注不一致，请结合上下文判断。')
+      }
+    }
+    if(!finite(p.label))continue
+    if(earlier&&/^(?:并列)?谓语(?:短语)?$/.test(earlier.label)&&/^(?:并列)?谓语(?:短语)?$/.test(p.label)&&
+       (p.label==='并列谓语'||(i>0&&/^(and|or|but|nor|yet)$/i.test(parts[i-1].text)&&local[i-1]===group))){
+      earlier.label=p.label='并列谓语'
+    }
+    previousVerb.set(group,p)
+  }
+}
+
+function hierarchy(parts:Part[],raw:unknown,notes:string[][]){
+  const warnings=new Set<string>()
+  const groups:Scope[]=[],tree:Branch[]=[]
+  const stack=[{end:parts.length,children:tree}]
+  const sorted=scopesFor(parts,raw,warnings)
+  const leaves=parts.map((part,id)=>({...part,id}))
+  let next=0
+  for(const [i,leaf] of leaves.entries()){
+    while(stack.length>1&&stack[stack.length-1].end===i)stack.pop()
+    while(sorted[next]?.start===i){
+      const group=sorted[next++]
+      const parent=stack[stack.length-1]
+      if(group.end>parent.end||stack.length>6){
+        warnings.add('部分结构范围互相冲突，只显示能够确认边界的层级。')
+        continue
+      }
+      const children:Branch[]=[]
+      parent.children.push({...group,id:parts.length+groups.length,children})
+      stack.push({end:group.end,children})
+      groups.push(group)
+    }
+    stack[stack.length-1].children.push(leaf)
+  }
+  // Rejected scopes must not influence the roles of words inside a visible clause.
+  clauseRoles(parts,groups,notes,warnings)
+  leaves.forEach((leaf,i)=>{leaf.label=parts[i].label})
+  return {tree,groups,warnings:Array.from(warnings)}
+}
+
+export function parentsOf(sentence:Sentence,id:number){
+  const block=sentence.groups[id-sentence.parts.length]
+  const start=block?.start??id, end=block?.end??id+1
+  return sentence.groups.flatMap((g,i)=>g!==block&&g.start<=start&&g.end>=end?[{label:g.label,id:sentence.parts.length+i}]:[])
+}
 export function parse(input:string,output:string):Sentence[]{
   const source=input.trim()
   const {pos,units}=chars(source)
   let list:any
   try {
-    const start=output.search(/[\[{]/)
-    const end=Math.max(output.lastIndexOf('}'),output.lastIndexOf(']'))
-    const resp=JSON.parse(output.slice(start,end+1))
+    const resp=readJSON(output)
     list=(Array.isArray(resp)?resp:[resp]).flatMap(o=>o.sentences??(o.parts?[o]:[]))
   }catch{throw Error('这次回答没有按约定格式返回。请重新分析，或减少一次输入的句数。')}
   if(!Array.isArray(list)||!list.length)throw Error(invalid)
@@ -63,12 +307,13 @@ export function parse(input:string,output:string):Sentence[]{
     const translation=asText(s?.translation)
     if(!Array.isArray(s?.parts)||!s.parts.length||!translation)throw Error(invalid)
     const parts:Part[]=[]
-    for(const row of s.parts){
-      const [label,text,gloss]=(Array.isArray(row)?row:[row?.role??row?.label,row?.text,row?.gloss??row?.meaning??row?.translation]).map(asText)
-      if(!text && /标点/.test(label))continue
-      if(!text||!label)throw Error(invalid)
+    const rawGroups=Array.isArray(s.groups??s.clauses)?[...(s.groups??s.clauses)]:[]
+    const rows=prepareRows(s.parts,rawGroups)
+    for(const {label,text,gloss} of rows){
       const check=chars(text).units
-      if(!check.length)continue
+      // Never insert a conjunction or a suggested zero complementizer into the text.
+      if(/^(and|or|but|that)$/i.test(text)&&/连词|引导|连接/.test(label)
+         &&check.some((c,i)=>c!==units[offset+i]))continue
       const start=offset
       for(const c of check) if(c!==units[offset++])throw Error(invalid)
       const part={label,text:'',gloss:gloss||'',gap:''}
@@ -80,7 +325,7 @@ export function parse(input:string,output:string):Sentence[]{
       if(asText(body))notes.push([asText(title),asText(body)])
     }
     if(!parts.length||!asText(s.core)||!notes.length)throw Error('这次缺少句子主干或讲解，请重新分析。')
-    return {parts,translation,core:asText(s.core),notes}
+    return {parts,translation,core:asText(s.core),notes,rawGroups}
   })
   if(!offset || offset!==units.length)throw Error(invalid)
   let left=0
@@ -99,8 +344,25 @@ export function parse(input:string,output:string):Sentence[]{
     part.gap=source.slice(right,left)
   })
   if(spans.map(({part})=>part.text+part.gap).join('')!==source)throw Error(invalid)
-  return result
+  return result.map(({parts,translation,core,notes,rawGroups})=>{
+    const before=original(parts,0,parts.length)
+    refineParts(parts)
+    if(before!==original(parts,0,parts.length))throw Error(invalid)
+    const structure=hierarchy(parts,rawGroups,notes)
+    const main=structure.groups.find(g=>g.label==='主句')
+    if(main&&structure.groups.some(g=>g!==main&&/非限制性定语从句|状语从句/.test(g.label)&&
+        (g.end<=main.start||g.start>=main.end)&&keyOf(core).includes(keyOf(g.text)))){
+      const text=main.text.replace(/[,，]$/,'')
+      core=text[0].toUpperCase()+text.slice(1)+(/[.!?]$/.test(text)?'':'.')
+    }
+    return {parts,translation,core,notes,...structure}
+  })
 }
+
+// Text copied from reading apps may lack spaces after a sentence. Insert
+// separators only in the model request. Alignment always uses the pasted text.
+const missingGap=/(?<=[a-z]{3}\.|[!?])(?=[A-Z][a-z]|I\b)/g
+export function forModel(text:string){return text.trim().replace(missingGap,' ')}
 
 export function batches(text:string):string[]{
   const t=text.trim()
@@ -109,9 +371,11 @@ export function batches(text:string):string[]{
   const segmenter = new (Intl as any).Segmenter('en',{granularity:'sentence'})
   const groups:string[]=[]
   let buffer='',count=0
-  for(const {segment} of segmenter.segment(t)){
+  const segments=Array.from(segmenter.segment(t) as Iterable<{segment:string}>)
+    .flatMap(item=>item.segment.split(missingGap))
+  for(const segment of segments){
     if(segment.trim().length>1800)throw Error('其中一个句子超过 1,800 个字符，请分段后再试。')
-    if(count>=3 || (buffer && (buffer+segment).length>650)){
+    if(count>=2 || (buffer && (buffer+segment).length>560)){
       if(buffer.trim())groups.push(buffer)
       buffer='';count=0
     }
@@ -122,7 +386,8 @@ export function batches(text:string):string[]{
 }
 export const sample = 'The book that you lent me last week helped me understand why small habits matter.'
 export const example=parse(sample,JSON.stringify({sentences:[{
-  parts:[['主语','The book','那本书'],['定语从句','that you lent me last week','你上周借给我的'],['谓语','helped','帮助了'],['宾语','me','我'],['宾语补足语','understand','理解'],['宾语从句','why small habits matter.','为什么小习惯很重要']],
+  groups:[['定语从句','that you lent me last week','修饰 book，说明是你上周借给我的那本书。'],['宾语从句','why small habits matter.','作 understand 的宾语，说明我明白了什么。']],
+  parts:[['主语','The book','那本书'],['关系代词兼宾语','that','指代书，作 lent 的直接宾语'],['主语','you','你'],['谓语','lent','借给'],['间接宾语','me','我'],['时间状语','last week','上周'],['谓语','helped','帮助了'],['宾语','me','我'],['宾语补足语','understand','理解'],['引导词','why','为什么，在从句中作原因状语'],['主语','small habits','小习惯'],['谓语','matter.','很重要']],
   core:'The book helped me understand why small habits matter.',
   translation:'你上周借给我的那本书让我明白了，为什么小习惯也很重要。',
   notes:[['The book … helped me understand …','先找“谁做了什么”。主语是那本书，helped 是 help 的过去式。help someone (to) do 表示“帮某人做某事”，这里省略了 to。'],

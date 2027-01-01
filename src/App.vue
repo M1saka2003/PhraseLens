@@ -5,7 +5,8 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { Settings2, Minus, Square, X, CircuitBoard, Cloud, Copy, ClipboardPaste, Sparkles,
   Check, ChevronLeft, ChevronRight, BookOpen, Brain, FileText, ListTree, LoaderCircle, Plus, RotateCw,
   Highlighter, ChevronDown, Languages, Unplug, Lightbulb } from '@lucide/vue'
-import {batches,parse,sample,example,tone,guide,type Sentence,type Part} from './analysis'
+import {batches,forModel,parse,sample,example,tone,guide,parentsOf,type Sentence} from './analysis'
+import GrammarBranch from './GrammarBranch.vue'
 import './style.css'
 
 const local={base:'http://127.0.0.1:8088/v1',model:'qwen3.8-flash-next-iq3_xxs',key:'',thinking:false}
@@ -26,13 +27,18 @@ const results=ref<Sentence[]>(example)
 const index=ref(0),pick=ref(-1),busy=ref(false),progress=ref(''),elapsed=ref(0)
 const failure=ref(''),notice=ref(''),mode=ref<'preset'|'manual'>('preset')
 const sentence=computed(()=>results.value[index.value])
-const selected=computed(()=>sentence.value?.parts[pick.value])
+const selected=computed(()=>{
+  const s=sentence.value,p=pick.value
+  return s && p>=0 ? (p<s.parts.length?s.parts[p]:s.groups[p-s.parts.length]) : undefined
+})
+const parents=computed(()=>selected.value?parentsOf(sentence.value,pick.value):[])
+const revision=ref(0)
 const readingCue=computed(()=>guide(selected.value?.label??''))
 const canRead=computed(()=>original.value===text.value && !!results.value.length)
 const wordCount=computed(()=>text.value.trim().match(/[a-z0-9]+(?:[’'-][a-z0-9]+)*/gi)?.length||0)
 const settingsDialog=ref<HTMLDialogElement>(), editor=ref<HTMLTextAreaElement>()
 const main=ref<HTMLElement>(),details=ref<HTMLElement>(),marked=ref<HTMLElement>()
-const ratio=ref(46),dragging=ref(false)
+const ratio=ref(49),dragging=ref(false)
 const testing=ref(false),probe=ref(''),valid=ref(false)
 const desktop=isTauri()?getCurrentWindow():undefined
 const maximized=ref(false)
@@ -49,11 +55,14 @@ function jump(i:number,p=-1,move=true){
   index.value=i;pick.value=p
   nextTick(()=>{
     resetScroll()
-    if(move)marked.value?.querySelector('[data-current=true]')?.scrollIntoView({block:'nearest',behavior:'smooth'})
+    if(move&&marked.value){
+      const row=marked.value.querySelector('[data-current=true]')
+      if(i===0)marked.value.scrollTop=0
+      else row?.scrollIntoView({block:'start',behavior:'smooth'})
+    }
   })
 }
 function select(i:number,p:number){jump(i,index.value===i&&pick.value===p?-1:p,false)}
-function partHint(part:Part){return part.label+(part.gloss?' · '+part.gloss:'')}
 function edit(fresh=false){
   if(busy.value)return
   if(fresh){text.value='';original.value='';results.value=[];demo.value=false;jump(0)}
@@ -62,7 +71,7 @@ function edit(fresh=false){
 function showExample(){
   if(busy.value)return
   text.value=original.value=sample;demo.value=true;failure.value=''
-  results.value=example;editing.value=false;jump(0)
+  results.value=example;revision.value++;editing.value=false;jump(0)
 }
 function inputChanged(){failure.value='';if(text.value!==sample)demo.value=false}
 function pasteText(v:string){
@@ -97,7 +106,7 @@ async function start(){
   try{
     for(const [i,chunk] of items.entries()){
       progress.value=items.length>1?'正在分析第 '+(i+1)+' / '+items.length+' 组':'正在翻译并分析语法'
-      const raw=await invoke<string>('analyze',{settings:connection,text:chunk.trim()})
+      const raw=await invoke<string>('analyze',{settings:connection,text:forModel(chunk)})
       if(id!==runId)return
       const rows=parse(chunk,raw)
       const endRow=rows[rows.length-1];const last=endRow.parts[endRow.parts.length-1]
@@ -105,7 +114,7 @@ async function start(){
       collected.push(...rows)
     }
     if(id!==runId)return
-    original.value=input;results.value=collected;editing.value=false;demo.value=false;jump(0)
+    original.value=input;results.value=collected;revision.value++;editing.value=false;demo.value=false;jump(0)
   }catch(err){
     if(id===runId)failure.value=err instanceof Error?err.message:String(err)
   }finally{
@@ -191,20 +200,19 @@ onBeforeUnmount(()=>{clearInterval(tick);clearTimeout(toastTimer);unlisten?.();w
           <button :class="{active:!editing}" :disabled="!canRead||busy" @click="editing=false;resetScroll()"><Highlighter/>语法标注</button>
         </div>
         <span v-if="demo" class="sample">示例</span>
-        <span v-if="!editing&&!busy" class="tip">点击色块看释义</span>
+        <span v-if="!editing&&!busy" class="tip">点标题看整段，点色块看词组</span>
         <div class="grow"/>
         <button v-if="!demo&&!text.trim()" class="plain" :disabled="busy" @click="showExample">查看示例</button>
         <button class="plain" title="替换为剪贴板内容" :disabled="busy" @click="paste"><ClipboardPaste/>粘贴</button>
         <button class="ic" aria-label="复制原文" title="复制原文" :disabled="!text" @click="copy(text)"><Copy/></button>
       </div>
       <textarea v-if="editing" ref="editor" v-model="text" @input="inputChanged" :readonly="busy" placeholder="输入或粘贴英文句子、段落…" autocomplete="off" spellcheck="false" aria-label="英文原文"></textarea>
-      <div v-else ref="marked" class="marked scroll">
+      <div v-else ref="marked" :key="revision" class="marked scroll">
         <div v-for="(row,i) in results" :key="i" class="row" :data-current="index===i">
           <button v-if="results.length>1" class="num" :class="{selected:index===i}" @click="jump(i)">{{i+1}}</button>
           <div class="parts">
-            <button v-for="(part,p) in row.parts" :key="p" :title="partHint(part)" class="part" :class="[tone(part.label),{chosen:index===i&&pick===p}]" @click="select(i,p)">
-              <small>{{part.label}}</small><span lang="en">{{part.text}}</span>
-            </button>
+            <GrammarBranch v-for="node in row.tree" :key="node.id" :node="node"
+              :picked="index===i?pick:-1" @select="select(i,$event)" />
           </div>
         </div>
       </div>
@@ -217,7 +225,7 @@ onBeforeUnmount(()=>{clearInterval(tick);clearTimeout(toastTimer);unlisten?.();w
         <button v-else class="outline" @click="stop"><X/>取消分析</button>
       </div>
     </section>
-    <div class="divider" aria-label="拖动调整上下区域高度" title="拖动调整上下高度，双击恢复" role="separator" tabindex="0" aria-orientation="horizontal" @dblclick="ratio=46" @pointerdown="dragging=true;($event.currentTarget as HTMLElement).setPointerCapture($event.pointerId)" @pointermove="resize" @pointerup="dragging=false" @lostpointercapture="dragging=false" @keydown.up.prevent="ratio=Math.max(32,ratio-3)" @keydown.down.prevent="ratio=Math.min(68,ratio+3)"><i></i></div>
+    <div class="divider" aria-label="拖动调整上下区域高度" title="拖动调整上下高度，双击恢复" role="separator" tabindex="0" aria-orientation="horizontal" @dblclick="ratio=49" @pointerdown="dragging=true;($event.currentTarget as HTMLElement).setPointerCapture($event.pointerId)" @pointermove="resize" @pointerup="dragging=false" @lostpointercapture="dragging=false" @keydown.up.prevent="ratio=Math.max(32,ratio-3)" @keydown.down.prevent="ratio=Math.min(68,ratio+3)"><i></i></div>
     <section class="panel lower">
       <div class="bar detail-head">
         <h2><BookOpen/>译文与详解</h2>
@@ -234,8 +242,13 @@ onBeforeUnmount(()=>{clearInterval(tick);clearTimeout(toastTimer);unlisten?.();w
       <div v-else-if="!canRead||!sentence" class="message"><Languages/><b>译文和语法讲解会显示在这里</b><p>输入英文后按 <kbd>Ctrl</kbd> + <kbd>Enter</kbd> 开始解析</p></div>
       <div v-else class="read scroll" ref="details">
         <div class="translation">{{sentence.translation}}</div>
+        <div v-for="w in sentence.warnings" :key="w" class="scope-warning">{{w}}</div>
         <div v-if="selected" class="focus" :class="tone(selected.label)">
-          <b>{{selected.label}}</b><strong>{{selected.text}}</strong><span>{{selected.gloss||'见下方讲解'}}</span>
+          <div v-if="parents.length" class="crumbs">
+            <button v-for="parent in parents" :key="parent.id" @click="jump(index,parent.id,false)">{{parent.label}}<ChevronRight/></button>
+            <span>{{selected.label}}</span>
+          </div>
+          <b v-if="!parents.length">{{selected.label}}</b><strong>{{selected.text}}</strong><span>{{selected.gloss||'见下方讲解'}}</span>
           <button class="ic" aria-label="收起词组释义" @click="pick=-1"><X/></button>
           <p v-if="readingCue" class="cue">{{readingCue}}</p>
         </div>
